@@ -1,0 +1,132 @@
+name: macOS packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Apple-Silicon
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - label: Intel
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Check release metadata
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            python3 scripts/release_preflight.py --tag "${GITHUB_REF_NAME}"
+          else
+            python3 scripts/release_preflight.py
+          fi
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Create locked backend runtime
+        run: python3 scripts/bootstrap_runtime.py
+
+      - name: Run backend tests
+        run: .runtime/bin/python -m unittest discover -s sidecar/tests -v
+
+      - name: Build native sidecar
+        run: python3 scripts/build_sidecar.py
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Check native shell
+        run: cargo check --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }}
+
+      - name: Build unsigned DMG
+        run: npx tauri build --target ${{ matrix.target }} --bundles dmg
+
+      - name: Give artifact a stable name
+        shell: bash
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          DMG_PATH="$(find "src-tauri/target/${{ matrix.target }}/release/bundle/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
+          test -n "${DMG_PATH}"
+          mkdir -p release
+          cp "${DMG_PATH}" "release/Memolith_${VERSION}_macOS_${{ matrix.label }}.dmg"
+          cd release
+          shasum -a 256 "Memolith_${VERSION}_macOS_${{ matrix.label }}.dmg" \
+            > "Memolith_${VERSION}_macOS_${{ matrix.label }}.dmg.sha256"
+
+      - name: Upload DMG and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: memolith-macos-${{ matrix.label }}
+          path: |
+            release/*.dmg
+            release/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download native packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: memolith-macos-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish unsigned DMGs
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: true
+          body: |
+            These macOS builds are unsigned and not notarized.
+            Download the package matching your Mac, move Memolith to Applications,
+            then use Control-click > Open or Privacy & Security > Open Anyway.
+            See docs/INSTALL_MACOS.md in the source repository.
+          files: |
+            release-assets/*.dmg
+            release-assets/*.sha256

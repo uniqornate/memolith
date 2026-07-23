@@ -1,0 +1,3 @@
+# Compatibility shim for existing developer commands.
+# Release and CI installs must include --require-hashes.
+-r requirements.lock
